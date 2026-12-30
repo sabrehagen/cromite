@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>History Stepper</title>
+  <style>
+    body { font: 22px/1.4 sans-serif; padding: 24px; }
+    #marker { padding: 12px; background: #eef; border: 2px solid #99c; }
+  </style>
+</head>
+<body>
+  <h1>History Stepper</h1>
+  <p>State: <span id="marker">PAGE_A_MARKER</span></p>
+  <p>step: <span id="step">0</span></p>
+  <script>
+    const M_A = "PAGE_A_MARKER";
+    const M_B = "PAGE_B_MARKER";
+    const marker = document.getElementById("marker");
+    const step = document.getElementById("step");
+
+    function render() {
+      marker.textContent = location.hash === "#b" ? M_B : M_A;
+    }
+
+    window.addEventListener("popstate", () => {
+      step.textContent = (parseInt(step.textContent, 10) + 1).toString();
+      render();
+    });
+
+    setTimeout(() => {
+      history.pushState({}, "", "#b");
+      step.textContent = "1";
+      render();
+    }, 1500);
+
+    render();
+  </script>
+</body>
+</html>

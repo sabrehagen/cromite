@@ -331,3 +331,7 @@ Eyeo-Adblock-for-Cromite.patch
 # extension patches
 Experimental-support-for-extensions-on-Android.patch
 Enable-extension-in-incognito.patch
+Fix-chrome.tabs.create-No-current-window-on-Android.patch
+
+# sabrehagen local patches
+Sticky-Hidden-Toolbar-flag.patch

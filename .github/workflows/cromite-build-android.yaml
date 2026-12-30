@@ -1,0 +1,962 @@
+name: Cromite Android build
+
+# Builds custom Android (and optional Linux) Cromite binaries on a self-hosted
+# runner using Docker + persistent ccache/out volumes, with optional Android
+# emulator end-to-end tests (tests/android/).
+#
+# Disk & RAM: see docs/notes; Chromium needs >=32 GB RAM and ~90–120 GB on
+# Docker's storage volume for one Android target + base image + ccache.
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Android arch [arm64/arm/x64]'
+        required: true
+        default: 'arm64'
+      target:
+        description: 'Build target [android/android-emu/linux/both]'
+        required: true
+        default: 'android'
+      debug:
+        description: 'Debug build? [true/false]'
+        required: true
+        default: 'false'
+      runner:
+        description: 'Runs-on label'
+        required: true
+        default: 'self-hosted'
+      cromite_image:
+        description: 'Optional prebuilt Docker image override (default: local build from uazo/chromium:<RELEASE>)'
+        required: false
+        default: ''
+      memory_limit:
+        description: 'Container memory cap (--memory); empty = auto'
+        required: false
+        default: ''
+      memory_swap:
+        description: 'Container memory+swap cap (--memory-swap); empty = auto'
+        required: false
+        default: ''
+      ninja_jobs:
+        description: 'Ninja parallel jobs (-j); empty = auto'
+        required: false
+        default: ''
+      vimium_c_src:
+        description: 'Optional host path to vimium-c-src for emulator Vimium tests'
+        required: false
+        default: ''
+  push:
+    # Keep `master` untriggered so automated upstream fork-sync pushes do not
+    # kick off full Chromium builds.
+    branches:
+      - sabrehagen
+      - 'claude/**'
+    paths:
+      - 'build/patches/**'
+      - 'build/cromite_patches_list.txt'
+      - 'build/cromite.gn_args'
+      - 'build/chromium.gn_args'
+      - 'build/local-overrides.gn_args'
+      - 'build/RELEASE'
+      - 'tools/**'
+      - 'tests/android/**'
+      - '.github/workflows/cromite-build-android.yaml'
+
+permissions:
+  contents: write  # pushes run logs to the ci-logs branch
+
+concurrency:
+  group: cromite-build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ github.event.inputs.runner || 'self-hosted' }}
+    timeout-minutes: 360
+
+    env:
+      ARCH: ${{ github.event.inputs.arch || 'arm64' }}
+      DEBUG_BUILD: ${{ github.event.inputs.debug || 'false' }}
+      LOGDIR: ${{ github.workspace }}/_ci_logs
+      INPUT_CROMITE_IMAGE: ${{ github.event.inputs.cromite_image || '' }}
+      INPUT_MEMORY_LIMIT: ${{ github.event.inputs.memory_limit || '' }}
+      INPUT_MEMORY_SWAP: ${{ github.event.inputs.memory_swap || '' }}
+      INPUT_NINJA_JOBS: ${{ github.event.inputs.ninja_jobs || '' }}
+      INPUT_VIMIUM_C_SRC: ${{ github.event.inputs.vimium_c_src || '' }}
+      TARGET: ${{ github.event.inputs.target || (contains(github.event.head_commit.message, '[emu-test]') && 'android-emu') || 'android' }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 1
+
+      - name: Initialise log directory
+        shell: bash
+        run: |
+          rm -rf "$LOGDIR"
+          mkdir -p "$LOGDIR"
+          {
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "sha=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "arch=${ARCH}"
+            echo "debug=${DEBUG_BUILD}"
+            echo "target=${TARGET}"
+            echo "started_at=$(date -u +%FT%TZ)"
+          } > "$LOGDIR/00-meta.txt"
+
+      - name: Decide build paths
+        id: decide
+        shell: bash
+        run: |
+          case "$TARGET" in
+            android)
+              RUN_ANDROID=true
+              RUN_LINUX=false
+              RUN_EMU=false
+              ;;
+            android-emu)
+              RUN_ANDROID=true
+              RUN_LINUX=false
+              RUN_EMU=true
+              ;;
+            linux)
+              RUN_ANDROID=false
+              RUN_LINUX=true
+              RUN_EMU=false
+              ;;
+            both)
+              RUN_ANDROID=true
+              RUN_LINUX=true
+              RUN_EMU=false
+              ;;
+            *)
+              echo "::error::Unsupported TARGET='$TARGET' (expected android, android-emu, linux, or both)"
+              exit 1
+              ;;
+          esac
+          echo "run_android=$RUN_ANDROID" >> "$GITHUB_OUTPUT"
+          echo "run_linux=$RUN_LINUX"     >> "$GITHUB_OUTPUT"
+          echo "run_emu=$RUN_EMU"         >> "$GITHUB_OUTPUT"
+          {
+            echo "TARGET=$TARGET"
+            echo "run_android=$RUN_ANDROID"
+            echo "run_linux=$RUN_LINUX"
+            echo "run_emu=$RUN_EMU"
+          } | tee "$LOGDIR/00b-decide.txt"
+
+      - name: Auto-detect runner resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOTAL_GB=$(awk '/MemTotal/{print int($2/1024/1024)}' /proc/meminfo)
+          AVAIL_GB=$(awk '/MemAvailable/{print int($2/1024/1024)}' /proc/meminfo)
+          CORES=$(nproc)
+
+          # Reserve max(10% of total RAM, 16 GB) for the host.
+          RESERVE_GB=$(( TOTAL_GB / 10 ))
+          [ "$RESERVE_GB" -lt 16 ] && RESERVE_GB=16
+          CONTAINER_GB=$(( AVAIL_GB - RESERVE_GB ))
+          [ "$CONTAINER_GB" -gt 200 ] && CONTAINER_GB=200
+          if [ "$CONTAINER_GB" -lt 16 ]; then
+            echo "::error::Only ${CONTAINER_GB}g available after ${RESERVE_GB}g reserve (avail=${AVAIL_GB}g); aborting"
+            exit 1
+          fi
+
+          # -j = min(cores, container_GB / 1.5), floored at 1.
+          J=$(( CONTAINER_GB * 10 / 15 ))
+          [ "$CORES" -lt "$J" ] && J=$CORES
+          [ "$J" -lt 1 ] && J=1
+
+          MEM=${INPUT_MEMORY_LIMIT:-${CONTAINER_GB}g}
+          SWP=${INPUT_MEMORY_SWAP:-$(( CONTAINER_GB + 16 ))g}
+          NJ=${INPUT_NINJA_JOBS:-$J}
+
+          # android-emu requires an x86_64 debug APK for KVM emulation and
+          # --load-extension / --enable-features command-line flag support.
+          if [ "$TARGET" = "android-emu" ]; then
+            ARCH=x64
+            DEBUG_BUILD=true
+            echo "ARCH=$ARCH" >> "$GITHUB_ENV"
+            echo "DEBUG_BUILD=$DEBUG_BUILD" >> "$GITHUB_ENV"
+          fi
+
+          {
+            grep -v -E '^(arch|debug|target)=' "$LOGDIR/00-meta.txt" || true
+            echo "arch=$ARCH"
+            echo "debug=$DEBUG_BUILD"
+            echo "target=$TARGET"
+          } > "$LOGDIR/00-meta.txt.new"
+          mv "$LOGDIR/00-meta.txt.new" "$LOGDIR/00-meta.txt"
+
+          echo "MEMORY_LIMIT=$MEM" >> "$GITHUB_ENV"
+          echo "MEMORY_SWAP=$SWP"  >> "$GITHUB_ENV"
+          echo "NINJA_JOBS=$NJ"    >> "$GITHUB_ENV"
+          {
+            echo "total_gb=$TOTAL_GB"
+            echo "available_gb=$AVAIL_GB"
+            echo "reserve_gb=$RESERVE_GB"
+            echo "cores=$CORES"
+            echo "container_gb=$CONTAINER_GB"
+            echo "auto_ninja_jobs=$J"
+            echo "memory_limit_used=$MEM"
+            echo "memory_swap_used=$SWP"
+            echo "ninja_jobs_used=$NJ"
+            echo "target=$TARGET"
+            echo "arch_effective=$ARCH"
+            echo "debug_effective=$DEBUG_BUILD"
+          } | tee "$LOGDIR/01a-resources.txt"
+
+      - name: Resolve Chromium version and build image
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '[:space:]' < repo/build/RELEASE)"
+          if [ -n "$INPUT_CROMITE_IMAGE" ]; then
+            IMG="$INPUT_CROMITE_IMAGE"
+            BUILD_LOCAL_IMAGE=false
+          else
+            IMG="sabrehagen/cromite-build:${VERSION}"
+            BUILD_LOCAL_IMAGE=true
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          echo "BUILD_LOCAL_IMAGE=$BUILD_LOCAL_IMAGE" >> "$GITHUB_ENV"
+          {
+            echo "chromium_version=$VERSION"
+            echo "image=$IMG"
+            echo "build_local_image=$BUILD_LOCAL_IMAGE"
+          } | tee "$LOGDIR/01-version.txt"
+
+      - name: Decide whether to skip Chromium build (test-only commit)
+        id: build_decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARTIFACTS_DIR="${GITHUB_WORKSPACE}/artifacts"
+          APK="$ARTIFACTS_DIR/ChromePublic.apk"
+          HASH_FILE="$ARTIFACTS_DIR/.build-inputs.sha256"
+
+          HASH=$(
+            {
+              ( cd repo && find \
+                  build/patches \
+                  build/cromite_patches_list.txt \
+                  build/cromite.gn_args \
+                  build/chromium.gn_args \
+                  build/local-overrides.gn_args \
+                  build/RELEASE \
+                  tools \
+                  -type f 2>/dev/null | sort | xargs -r sha256sum )
+              echo "ARCH=${ARCH}"
+              echo "DEBUG=${DEBUG_BUILD}"
+              echo "IMG=${IMG}"
+            } | sha256sum | awk '{print $1}'
+          )
+
+          SKIP=false
+          REASON=""
+          if [ "$TARGET" != "android-emu" ]; then
+            REASON="target=$TARGET (APK reuse only enabled for android-emu)"
+          elif [ ! -f "$APK" ]; then
+            REASON="no cached APK at $APK"
+          elif [ ! -f "$HASH_FILE" ]; then
+            REASON="no build-inputs hash stamp at $HASH_FILE"
+          else
+            STORED="$(cat "$HASH_FILE")"
+            if [ "$HASH" = "$STORED" ]; then
+              SKIP=true
+              REASON="hash match (${HASH:0:12}); reusing cached APK"
+            else
+              REASON="hash changed: stored=${STORED:0:12} current=${HASH:0:12}"
+            fi
+          fi
+
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "current_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+          {
+            echo "target=$TARGET"
+            echo "arch=$ARCH"
+            echo "debug=$DEBUG_BUILD"
+            echo "current_hash=$HASH"
+            echo "skip=$SKIP"
+            echo "reason=$REASON"
+            [ -f "$HASH_FILE" ] && echo "stored_hash=$(cat "$HASH_FILE")"
+            [ -f "$APK" ] && echo "apk_size=$(stat -c%s "$APK")"
+          } | tee "$LOGDIR/01b-build-decide.txt"
+
+      - name: Note cached APK reuse
+        if: success() && steps.build_decide.outputs.skip == 'true'
+        shell: bash
+        run: |
+          APK="${GITHUB_WORKSPACE}/artifacts/ChromePublic.apk"
+          ls -la "$APK" | tee "$LOGDIR/01c-build-skipped.txt"
+          echo "reason=${{ steps.build_decide.outputs.reason }}" >> "$LOGDIR/01c-build-skipped.txt"
+
+      - name: Prepare build container image
+        if: steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_LOCAL_IMAGE" = "false" ]; then
+            docker pull "$IMG" 2>&1 | tee "$LOGDIR/02-docker-image.log"
+            exit 0
+          fi
+
+          # Reuse already-built local image for this Chromium version unless
+          # tools/images/local-build/Dockerfile changed.
+          DF_HASH=$(sha256sum repo/tools/images/local-build/Dockerfile | awk '{print $1}')
+          EXISTING_HASH=$(docker image inspect "$IMG" --format '{{index .Config.Labels "sabrehagen.dockerfile.sha256"}}' 2>/dev/null || true)
+          if [ "$EXISTING_HASH" = "$DF_HASH" ]; then
+            echo "Reusing local image $IMG (dockerfile sha256=${DF_HASH:0:12})" | tee "$LOGDIR/02-docker-image.log"
+            exit 0
+          fi
+
+          echo "Pulling base image uazo/chromium:${VERSION}..." | tee "$LOGDIR/02-docker-image.log"
+          docker pull "uazo/chromium:${VERSION}" 2>&1 | tee -a "$LOGDIR/02-docker-image.log"
+
+          echo "Building local image $IMG..." | tee -a "$LOGDIR/02-docker-image.log"
+          DOCKER_BUILDKIT=1 docker build \
+            --build-arg "VERSION=${VERSION}" \
+            --label "sabrehagen.dockerfile.sha256=${DF_HASH}" \
+            -t "$IMG" \
+            repo/tools/images/local-build 2>&1 | tee -a "$LOGDIR/02-docker-image.log"
+
+      - name: Start build container
+        if: steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker volume create cromite-out >/dev/null
+          docker volume create cromite-cipd >/dev/null
+          docker volume create cromite-ccache >/dev/null
+
+          TARGET_IMG_ID=$(docker image inspect "$IMG" --format '{{.Id}}')
+          REUSE=false
+          if docker inspect cromitebuild >/dev/null 2>&1; then
+            EXISTING_IMG_ID=$(docker inspect cromitebuild --format '{{.Image}}')
+            if [ "$EXISTING_IMG_ID" = "$TARGET_IMG_ID" ]; then
+              REUSE=true
+            else
+              echo "Image changed; recreating cromitebuild container"
+              docker rm -f cromitebuild >/dev/null
+            fi
+          fi
+
+          if [ "$REUSE" = "true" ]; then
+            echo "Reusing existing cromitebuild container ($IMG)" | tee "$LOGDIR/03-docker-create.log"
+            docker start cromitebuild 2>&1 | tee -a "$LOGDIR/03-docker-create.log"
+          else
+            docker create --name cromitebuild \
+              --memory="${MEMORY_LIMIT}" \
+              --memory-swap="${MEMORY_SWAP}" \
+              --oom-kill-disable=false \
+              -e WORKSPACE=/home/lg/working_dir \
+              -e TARGET_ISDEBUG="${DEBUG_BUILD}" \
+              -e NINJA_JOBS="${NINJA_JOBS}" \
+              -v cromite-out:/home/lg/working_dir/chromium/src/out \
+              -v cromite-cipd:/home/lg/working_dir/.cipd_cache \
+              -v cromite-ccache:/home/lg/working_dir/.ccache \
+              --entrypoint tail \
+              "$IMG" -f /dev/null 2>&1 | tee "$LOGDIR/03-docker-create.log"
+            docker start cromitebuild 2>&1 | tee -a "$LOGDIR/03-docker-create.log"
+          fi
+
+          docker exec -u 0 cromitebuild bash -c '
+            mkdir -p /home/lg/working_dir/.ccache /home/lg/working_dir/.cipd_cache /home/lg/working_dir/chromium/src/out /home/lg/working_dir/cromite
+            chown -R lg:lg /home/lg/working_dir/chromium/src/out /home/lg/working_dir/.cipd_cache /home/lg/working_dir/.ccache /home/lg/working_dir/cromite
+            chmod -R u+rwX,g+rwX /home/lg/working_dir/.ccache /home/lg/working_dir/.cipd_cache
+          ' 2>&1 | tee -a "$LOGDIR/03-docker-create.log"
+
+      - name: Copy overlay into container
+        if: steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec cromitebuild bash -c 'rm -rf /home/lg/working_dir/cromite/build /home/lg/working_dir/cromite/tools'
+          docker cp "${GITHUB_WORKSPACE}/repo/build" cromitebuild:/home/lg/working_dir/cromite/build
+          docker cp "${GITHUB_WORKSPACE}/repo/tools" cromitebuild:/home/lg/working_dir/cromite/tools
+          docker exec -u 0 cromitebuild chown -R lg:lg /home/lg/working_dir/cromite/build /home/lg/working_dir/cromite/tools
+          docker exec cromitebuild bash -c 'ls -la /home/lg/working_dir/cromite/build/patches | head -n 5' \
+            2>&1 | tee "$LOGDIR/04-overlay.log"
+
+      - name: Sync patch history and apply patches
+        if: steps.build_decide.outputs.skip != 'true'
+        id: apply
+        shell: bash
+        run: |
+          set -o pipefail
+          docker exec cromitebuild bash -lc '
+            set -euo pipefail
+            export HOME=/home/lg/working_dir
+            cd /home/lg/working_dir/chromium/src
+
+            # Compute desired (patch_file, sha256) sequence matching
+            # apply-all-patch.sh (excluding Automated-domain-substitution when
+            # SKIPAUTOGENERATED=true).
+            DESIRED_MANIFEST="/home/lg/working_dir/.desired-patches.sha256"
+            APPLIED_MANIFEST="/home/lg/working_dir/.applied-patches.sha256"
+            : > "$DESIRED_MANIFEST"
+            while IFS= read -r line; do
+              case "$line" in
+                ""|\#*|-*|=*|1*) continue ;;
+                *Automated-domain-substitution*) continue ;;
+                *.patch)
+                  p="/home/lg/working_dir/cromite/build/patches/$line"
+                  printf "%s %s\n" "$(sha256sum "$p" | awk "{print \$1}")" "$line" >> "$DESIRED_MANIFEST"
+                  ;;
+              esac
+            done < /home/lg/working_dir/cromite/build/cromite_patches_list.txt
+
+            # If the container was reused and any patch was edited, removed,
+            # or reordered, rewind git HEAD back to the last unchanged prefix
+            # commit (or cromite-base) so modified patches always re-apply.
+            if git rev-parse --verify cromite-base >/dev/null 2>&1; then
+              if [ -f "$APPLIED_MANIFEST" ]; then
+                MATCH_LAST=""
+                exec 3<"$APPLIED_MANIFEST"
+                exec 4<"$DESIRED_MANIFEST"
+                while true; do
+                  a="" ; b=""
+                  IFS= read -r a <&3 || true
+                  IFS= read -r b <&4 || true
+                  if [ -z "$a" ] && [ -z "$b" ]; then
+                    break
+                  fi
+                  if [ "$a" = "$b" ] && [ -n "$a" ]; then
+                    MATCH_LAST=$(printf "%s\n" "$a" | awk "{print \$2}")
+                  else
+                    # Prefix diverged here — reset to MATCH_LAST or cromite-base.
+                    if [ -n "$MATCH_LAST" ]; then
+                      TARGET_SHA=$(git log cromite-base..HEAD --grep="FILE:${MATCH_LAST}$" --format="%H" -n 1)
+                    else
+                      TARGET_SHA=""
+                    fi
+                    if [ -n "$TARGET_SHA" ]; then
+                      echo "Patch series diverged after ${MATCH_LAST}; rewinding to ${TARGET_SHA:0:12}"
+                      git reset --hard "$TARGET_SHA"
+                    else
+                      echo "Patch series diverged at start; rewinding to cromite-base"
+                      git reset --hard cromite-base
+                    fi
+                    git clean -fdq
+                    break
+                  fi
+                done
+                exec 3<&- 4<&-
+              else
+                echo "No prior applied-patches manifest; resetting to cromite-base"
+                git reset --hard cromite-base
+                git clean -fdq
+              fi
+            fi
+
+            export SILENT=true
+            export SKIPAUTOGENERATED=true
+            bash /home/lg/working_dir/cromite/tools/apply-all-patch.sh
+            cp "$DESIRED_MANIFEST" "$APPLIED_MANIFEST"
+          ' |& tee "$LOGDIR/10-apply-patches.log"
+
+      - name: Capture rejected hunks on patch failure
+        if: failure() && steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$LOGDIR/rej"
+          docker exec cromitebuild bash -lc '
+            cd /home/lg/working_dir/chromium/src
+            REJS=$(find . -name "*.rej")
+            echo "REJECTS=$(printf "%s" "$REJS" | grep -c . || true)"
+            if [ -n "$REJS" ]; then
+              find . -name "*.rej" -print0 | tar --null -czf /tmp/rejects.tgz --files-from -
+            fi
+          ' 2>&1 | tee "$LOGDIR/11-rejects-summary.log"
+          docker cp cromitebuild:/tmp/rejects.tgz "$LOGDIR/rej/rejects.tgz" 2>/dev/null || true
+
+      - name: Invalidate stale generated cromite_flags and resources
+        if: steps.apply.outcome == 'success'
+        shell: bash
+        run: |
+          set +e
+          docker exec -u 0 cromitebuild bash -lc '
+            set +e
+            find /home/lg/working_dir/chromium/src/cromite_flags -name "placeholder.txt" -exec touch {} + 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -path "*cromite_flags*" -name "*.inc" -delete 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -name "chrome_browser_flags_*.inc" -delete 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -name "about_flags.o" -delete 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -name "*.resources.zip" -delete 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -name "*.ap_" -delete 2>/dev/null
+            find /home/lg/working_dir/chromium/src/out -name "chrome_public_apk*.srcjar" -delete 2>/dev/null
+            true
+          ' 2>&1 | tee "$LOGDIR/12-invalidate.log"
+
+      - name: Greyscale launcher icon (visual marker for fork)
+        if: steps.apply.outcome == 'success' && steps.decide.outputs.run_android == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec cromitebuild \
+            python3 /home/lg/working_dir/cromite/tools/greyscale-icons.py \
+            /home/lg/working_dir/chromium/src \
+            2>&1 | tee "$LOGDIR/15-greyscale-icon.log"
+
+      - name: Configure GN (Android ${{ env.ARCH }})
+        if: steps.apply.outcome == 'success' && steps.decide.outputs.run_android == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          docker exec cromitebuild bash -lc "
+            set -euo pipefail
+            unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
+            export PATH=\$WORKSPACE/chromium/src/third_party/llvm-build/Release+Asserts/bin:\$WORKSPACE/depot_tools:/usr/local/go/bin:\$WORKSPACE/mtool/bin:\$PATH
+            export HOME=/home/lg/working_dir
+            cd \$HOME/chromium/src
+            mkdir -p out/cromite
+            {
+              echo 'target_os = \"android\"'
+              echo 'target_cpu = \"${ARCH}\"'
+              if [ \"\$TARGET_ISDEBUG\" = 'true' ]; then echo 'is_debug = true'; else echo 'is_debug = false'; fi
+              cat /home/lg/working_dir/cromite/build/chromium.gn_args
+              echo
+              cat /home/lg/working_dir/cromite/build/cromite.gn_args
+              echo
+              if [ -f /home/lg/working_dir/cromite/build/local-overrides.gn_args ]; then
+                cat /home/lg/working_dir/cromite/build/local-overrides.gn_args
+                echo
+              fi
+            } > out/cromite/args.gn
+            cat out/cromite/args.gn
+            gn gen out/cromite
+          " |& tee "$LOGDIR/20-gn.log"
+
+      - name: Build chrome_public_apk
+        if: steps.apply.outcome == 'success' && steps.decide.outputs.run_android == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          docker exec cromitebuild bash -lc "
+            set -euo pipefail
+            unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
+            export PATH=\$WORKSPACE/chromium/src/third_party/llvm-build/Release+Asserts/bin:\$WORKSPACE/depot_tools:/usr/local/go/bin:\$WORKSPACE/mtool/bin:\$PATH
+            export HOME=/home/lg/working_dir
+            export CCACHE_DIR=/home/lg/working_dir/.ccache
+            export CCACHE_MAXSIZE=20G
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_BASEDIR=/home/lg/working_dir/chromium/src
+            cd \$HOME/chromium/src
+
+            ccache -V 2>&1 | head -1 || true
+            ccache -s 2>&1 | head -10 || true
+
+            JFLAG=
+            [ -n \"\${NINJA_JOBS:-}\" ] && JFLAG=\"-j \${NINJA_JOBS}\"
+            if [ -f \"\$WORKSPACE/depot_tools/siso.py\" ]; then
+              python3 \"\$WORKSPACE/depot_tools/siso.py\" ninja -C out/cromite \$JFLAG chrome_public_apk --offline
+            else
+              python3 \"\$WORKSPACE/depot_tools/autoninja.py\" -C out/cromite \$JFLAG chrome_public_apk
+            fi
+
+            ccache -s 2>&1 | tee /home/lg/working_dir/ccache-stats.log || true
+          " |& tee "$LOGDIR/30-build.log"
+          docker cp cromitebuild:/home/lg/working_dir/ccache-stats.log "$LOGDIR/35-ccache-stats.log" 2>/dev/null || true
+
+      - name: Configure and build Linux desktop chrome
+        if: steps.apply.outcome == 'success' && steps.decide.outputs.run_linux == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          docker exec cromitebuild bash -lc "
+            set -euo pipefail
+            unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
+            export PATH=\$WORKSPACE/chromium/src/third_party/llvm-build/Release+Asserts/bin:\$WORKSPACE/depot_tools:/usr/local/go/bin:\$WORKSPACE/mtool/bin:\$PATH
+            export HOME=/home/lg/working_dir
+            export CCACHE_DIR=/home/lg/working_dir/.ccache
+            export CCACHE_MAXSIZE=20G
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_BASEDIR=/home/lg/working_dir/chromium/src
+            cd \$HOME/chromium/src
+            mkdir -p out/cromite-linux
+            {
+              echo 'target_os = \"linux\"'
+              echo 'target_cpu = \"x64\"'
+              if [ \"\$TARGET_ISDEBUG\" = 'true' ]; then echo 'is_debug = true'; else echo 'is_debug = false'; fi
+              cat /home/lg/working_dir/cromite/build/chromium.gn_args
+              echo
+              cat /home/lg/working_dir/cromite/build/cromite.gn_args
+              echo
+              if [ -f /home/lg/working_dir/cromite/build/local-overrides.gn_args ]; then
+                cat /home/lg/working_dir/cromite/build/local-overrides.gn_args
+                echo
+              fi
+            } > out/cromite-linux/args.gn
+            gn gen out/cromite-linux
+            JFLAG=
+            [ -n \"\${NINJA_JOBS:-}\" ] && JFLAG=\"-j \${NINJA_JOBS}\"
+            if [ -f \"\$WORKSPACE/depot_tools/siso.py\" ]; then
+              python3 \"\$WORKSPACE/depot_tools/siso.py\" ninja -C out/cromite-linux \$JFLAG chrome --offline
+            else
+              python3 \"\$WORKSPACE/depot_tools/autoninja.py\" -C out/cromite-linux \$JFLAG chrome
+            fi
+          " |& tee "$LOGDIR/32-build-linux.log"
+
+      - name: Smoke-test Linux binary
+        if: steps.apply.outcome == 'success' && steps.decide.outputs.run_linux == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/cromite-linux-bin
+          mkdir -p /tmp/cromite-linux-bin
+          docker cp cromitebuild:/home/lg/working_dir/chromium/src/out/cromite-linux/. /tmp/cromite-linux-bin/
+          chmod +x /tmp/cromite-linux-bin/chrome
+          PROFDIR=$(mktemp -d)
+          trap 'rm -rf "$PROFDIR" /tmp/cromite-linux-bin' EXIT
+          set +e
+          timeout --preserve-status 12 /tmp/cromite-linux-bin/chrome \
+            --headless --no-sandbox --disable-gpu --no-first-run \
+            --user-data-dir="$PROFDIR" \
+            --dump-dom about:blank \
+            > "$LOGDIR/45-smoketest-stdout.log" 2> "$LOGDIR/45-smoketest-stderr.log"
+          RC=$?
+          set -e
+          echo "smoketest exit=$RC" >> "$LOGDIR/45-smoketest-stdout.log"
+          if grep -qE "FATAL:|CHECK failed|Trace/breakpoint|Aborted|Segmentation fault|UNREACHABLE|cannot be found in FeatureMap" \
+                "$LOGDIR/45-smoketest-stderr.log"; then
+            echo "::error::Linux binary smoke test detected a crash signature"
+            grep -nE "FATAL:|CHECK failed|Trace/breakpoint|Aborted|Segmentation fault|UNREACHABLE|cannot be found in FeatureMap" \
+                "$LOGDIR/45-smoketest-stderr.log" | head -10
+            exit 1
+          fi
+
+      - name: Copy APK and stamp build-inputs hash
+        if: success() && steps.decide.outputs.run_android == 'true' && steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          docker cp cromitebuild:/home/lg/working_dir/chromium/src/out/cromite/apks/. artifacts/
+          echo "${{ steps.build_decide.outputs.current_hash }}" > artifacts/.build-inputs.sha256
+          ls -la artifacts/ | tee "$LOGDIR/40-artifacts.log"
+
+      - name: Upload APK artifact
+        if: success() && steps.decide.outputs.run_android == 'true' && steps.build_decide.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cromite-android-${{ env.ARCH }}${{ env.DEBUG_BUILD == 'true' && '-debug' || '' }}
+          path: artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check /dev/kvm access (Android emulator)
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "whoami=$(whoami) uid=$(id -u) groups=$(id -Gn)"
+            ls -la /dev/kvm 2>&1 || true
+          } | tee "$LOGDIR/55-kvm.log"
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm not present on this runner; cannot run Android emulator"
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm 2>/dev/null || chmod 666 /dev/kvm 2>/dev/null || true
+
+      - name: Resolve optional vimium-c-src path
+        id: vimium_src
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FOUND=""
+          for cand in \
+            "$INPUT_VIMIUM_C_SRC" \
+            "${VIMIUM_C_SRC:-}" \
+            "${GITHUB_WORKSPACE}/repo/vimium-c-src" \
+            "${GITHUB_WORKSPACE}/vimium-c-src"; do
+            if [ -n "$cand" ] && [ -f "$cand/dist/manifest.json" ]; then
+              FOUND="$cand"
+              break
+            fi
+          done
+          echo "path=$FOUND" >> "$GITHUB_OUTPUT"
+          if [ -n "$FOUND" ]; then
+            echo "VIMIUM_C_SRC=$FOUND" >> "$GITHUB_ENV"
+            echo "Using vimium-c-src at $FOUND"
+          else
+            echo "::notice::vimium-c-src not found; Vimium/SAF tests will be skipped"
+          fi
+
+      - name: Set up Java 17 (Android SDK + emulator)
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools emulator'
+
+      - name: Create and boot Android emulator AVD
+        id: emu_boot
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 4 -name sdkmanager -type f | head -1)
+          AVDMGR=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 4 -name avdmanager -type f | head -1)
+          if [ -z "$SDKMGR" ] || [ -z "$AVDMGR" ]; then
+            echo "::error::sdkmanager/avdmanager not found under $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+
+          SYSIMG="system-images;android-34;default;x86_64"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "$SYSIMG" 2>&1 | tee "$LOGDIR/56d-sysimg-install.log"
+
+          rm -rf "$HOME/.android/avd/test.avd" "$HOME/.android/avd/test.ini"
+          echo "no" | "$AVDMGR" create avd -n test -k "$SYSIMG" -d "pixel_6" --force 2>&1 | tee "$LOGDIR/56e-avd-create.log"
+
+          AVD_CFG="$HOME/.android/avd/test.avd/config.ini"
+          printf '%s\n' \
+            'hw.ramSize=4096' \
+            'vm.heapSize=512' \
+            'hw.audioInput=no' \
+            'hw.audioOutput=no' \
+            'disk.dataPartition.size=4096M' \
+            'hw.keyboard=yes' \
+            'hw.keyboard.lid=no' \
+            >> "$AVD_CFG"
+
+          adb start-server >/dev/null 2>&1 || true
+          EMU_LOG="$LOGDIR/56f-emulator-stdout.log"
+          nohup emulator -avd test \
+            -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
+            -camera-back none -no-snapshot-save -accel on -no-metrics \
+            > "$EMU_LOG" 2>&1 &
+          EMU_PID=$!
+          echo "started=true" >> "$GITHUB_OUTPUT"
+
+          BOOTED=0
+          for i in $(seq 1 60); do
+            sleep 10
+            BC=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            echo "[$((i*10))s] sys.boot_completed=${BC:-empty}" | tee -a "$LOGDIR/56g-boot-wait.log"
+            if [ "$BC" = "1" ]; then
+              BOOTED=1
+              break
+            fi
+            if ! kill -0 "$EMU_PID" 2>/dev/null; then
+              echo "::error::Emulator process $EMU_PID exited prematurely"
+              tail -100 "$EMU_LOG"
+              exit 1
+            fi
+          done
+          if [ "$BOOTED" != "1" ]; then
+            echo "::error::Emulator did not reach sys.boot_completed=1 within 600s"
+            tail -100 "$EMU_LOG"
+            exit 1
+          fi
+
+          adb shell settings put global window_animation_scale 0.0
+          adb shell settings put global transition_animation_scale 0.0
+          adb shell settings put global animator_duration_scale 0.0
+
+      - name: Install APK and optional Vimium C extension
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          APK="${GITHUB_WORKSPACE}/artifacts/ChromePublic.apk"
+          adb install -r "$APK" 2>&1 | tee "$LOGDIR/57-emu-install.log"
+
+          if [ -n "${VIMIUM_C_SRC:-}" ] && [ -d "${VIMIUM_C_SRC}/dist" ]; then
+            adb shell "rm -rf /sdcard/Download/vimium-dist"
+            adb push "${VIMIUM_C_SRC}/dist" /sdcard/Download/vimium-dist 2>&1 | tail -5
+          fi
+
+      - name: Set up Python for Android tests
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Android test deps and initialise uiautomator2
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          python3 -m pip install --upgrade pip >/dev/null
+          python3 -m pip install -r "${GITHUB_WORKSPACE}/repo/tests/android/requirements.txt" 2>&1 | tail -10
+          adb root
+          adb wait-for-device
+          python3 -m uiautomator2 init 2>&1 | tail -20
+
+      - name: Build test-instrumented Vimium C (if vimium-c-src present)
+        if: success() && steps.decide.outputs.run_emu == 'true' && steps.vimium_src.outputs.path != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "${VIMIUM_C_SRC}/node_modules" ]; then
+            npm --prefix "${VIMIUM_C_SRC}" install 2>&1 | tail -20
+          fi
+          python3 "${GITHUB_WORKSPACE}/repo/tests/android/scripts/build_test_vimium.py" 2>&1 | tee "$LOGDIR/57c-vimium-test-build.log"
+
+      - name: Run Android tests (pytest)
+        id: pytest
+        if: success() && steps.decide.outputs.run_emu == 'true'
+        shell: bash
+        run: |
+          set +e
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export TEST_LOGDIR="${LOGDIR}/android-tests"
+          export CROMITE_PKG="io.github.sabrehagen.cromite"
+          mkdir -p "$TEST_LOGDIR"
+
+          cd "${GITHUB_WORKSPACE}/repo/tests/android"
+          python3 -m pytest -v \
+            --html="${TEST_LOGDIR}/report.html" --self-contained-html \
+            --junit-xml="${TEST_LOGDIR}/junit.xml" \
+            2>&1 | tee "${TEST_LOGDIR}/pytest.log"
+          PYTEST_RC=${PIPESTATUS[0]}
+          echo "pytest_rc=$PYTEST_RC" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Capture tombstones and shut down emulator
+        if: always() && steps.emu_boot.outputs.started == 'true'
+        shell: bash
+        run: |
+          set +e
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          mkdir -p "${LOGDIR}/62-tombstones"
+          adb root >/dev/null 2>&1 || true
+          adb wait-for-device >/dev/null 2>&1 || true
+          adb pull /data/tombstones "${LOGDIR}/62-tombstones/" >/dev/null 2>&1 || true
+          adb logcat -d -v threadtime > "${LOGDIR}/67-final-logcat.log" 2>&1 || true
+          adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+          pkill -f 'emulator -avd test' >/dev/null 2>&1 || true
+          adb kill-server >/dev/null 2>&1 || true
+          true
+
+      - name: Stop build container
+        if: always() && steps.build_decide.outputs.skip != 'true'
+        shell: bash
+        run: |
+          # Keep the container stopped (not removed) so the chromium/src git
+          # state in its writable layer is reused on subsequent runs.
+          docker stop cromitebuild 2>&1 | tee -a "$LOGDIR/99-teardown.log" || true
+
+      - name: Finalise log bundle
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "finished_at=$(date -u +%FT%TZ)"
+            echo "job_status=${{ job.status }}"
+          } >> "$LOGDIR/00-meta.txt"
+
+          {
+            for f in 00-meta.txt 01-version.txt 11-rejects-summary.log; do
+              if [ -f "$LOGDIR/$f" ]; then
+                echo "===== $f ====="
+                cat "$LOGDIR/$f"
+                echo
+              fi
+            done
+            for f in 10-apply-patches.log 20-gn.log 30-build.log; do
+              if [ -f "$LOGDIR/$f" ]; then
+                echo "===== tail -n 200 $f ====="
+                tail -n 200 "$LOGDIR/$f"
+                echo
+              fi
+            done
+          } > "$LOGDIR/SUMMARY.txt"
+
+          for f in "$LOGDIR"/*.log; do
+            [ -f "$f" ] || continue
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 12000 ]; then
+              {
+                head -n 5000 "$f"
+                echo
+                echo "...[truncated $((lines - 10000)) lines]..."
+                echo
+                tail -n 5000 "$f"
+              } > "$f.trim"
+              mv "$f.trim" "$f"
+            fi
+          done
+
+      - name: Publish logs to ci-logs branch
+        if: always()
+        timeout-minutes: 8
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          PUBDIR="$(mktemp -d)"
+          trap 'rm -rf "$PUBDIR"' EXIT
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          cd "$PUBDIR"
+          git init -q
+          git config user.email ci@local
+          git config user.name cromite-ci
+          git config rebase.autoStash false
+          git remote add origin "$REMOTE"
+
+          DEST="commits/${GITHUB_SHA}"
+
+          stage_on_remote() {
+            git rebase --abort 2>/dev/null
+            rm -rf .git/rebase-merge .git/rebase-apply 2>/dev/null
+            find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+            if git fetch --depth 50 origin ci-logs 2>/dev/null; then
+              git checkout -B ci-logs FETCH_HEAD
+            else
+              git checkout --orphan ci-logs
+            fi
+            rm -rf "$DEST"
+            mkdir -p "$DEST"
+            cp -r "$LOGDIR"/* "$DEST"/ 2>/dev/null || true
+            git add -A
+            if git diff --cached --quiet; then
+              return 1
+            fi
+            git commit -q -m "ci: ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT} ${{ job.status }} (sha ${GITHUB_SHA:0:8})"
+          }
+
+          PUBLISHED=0
+          for i in 1 2 3 4 5; do
+            if ! stage_on_remote; then
+              PUBLISHED=skip
+              break
+            fi
+            if git push origin ci-logs:ci-logs; then
+              PUBLISHED=1
+              break
+            fi
+            sleep $((2 ** i))
+          done
+
+          if [ "$PUBLISHED" = "0" ]; then
+            echo "::warning::ci-logs publish failed after 5 retries"
+          fi
+
+      - name: Re-fail job on pytest failure
+        if: always() && steps.pytest.outputs.pytest_rc != '' && steps.pytest.outputs.pytest_rc != '0'
+        shell: bash
+        run: |
+          echo "::error::Android tests failed (pytest rc=${{ steps.pytest.outputs.pytest_rc }})"
+          exit ${{ steps.pytest.outputs.pytest_rc }}

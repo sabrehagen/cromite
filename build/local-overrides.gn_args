@@ -1,0 +1,24 @@
+# Local GN overrides applied AFTER build/cromite.gn_args (later entries win).
+# Keep this short and well-commented; everything here intentionally diverges
+# from upstream Cromite.
+
+# --- Package rename: install side-by-side with stock Cromite ---
+# Gives this build its own UID, /data/data/<pkg>/ profile dir, and signing
+# identity so stock Cromite (org.cromite.cromite) remains intact as a fallback.
+chrome_public_manifest_package    = "io.github.sabrehagen.cromite"
+system_webview_package_name       = "io.github.sabrehagen.webview"
+system_webview_shell_package_name = "io.github.sabrehagen.webview_shell"
+
+# --- Link memory cap ---
+# Cromite enables ThinLTO, and Chromium's build/toolchain/concurrent_links.gni
+# rejects an explicit concurrent_links override when ThinLTO is enabled
+# (it auto-derives from RAM/CPU instead). Peak link memory is bounded via the
+# workflow's docker --memory cap and ninja -j N. On smaller-RAM hosts you can
+# uncomment the line below to trade build speed for lower peak link RAM:
+#   use_thin_lto = false
+
+# --- Compiler cache ---
+# Wrap clang in ccache so unchanged translation units don't recompile across
+# runs. The workflow mounts the persistent cromite-ccache Docker volume at
+# /home/lg/working_dir/.ccache.
+cc_wrapper = "ccache"

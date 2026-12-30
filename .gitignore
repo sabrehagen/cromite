@@ -4,3 +4,7 @@
 
 /.vs
 /temp
+/.ci-cache
+/_test-logs
+**/__pycache__/
+**/.pytest_cache/

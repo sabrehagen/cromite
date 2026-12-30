@@ -1,0 +1,162 @@
+From: Cromite Sticky Hidden Toolbar <noreply@example.com>
+Date: Sat, 25 Apr 2026 00:00:00 +0000
+Subject: Sticky hidden toolbar after scroll-away
+
+Adds always-on "sticky hidden toolbar" behaviour on Android:
+
+  * BrowserStateBrowserControlsVisibilityDelegate tracks live instances
+    and consults a process-wide latch in calculateVisibilityConstraints().
+    While latched, the method returns HIDDEN (beating SHOWN forcing from
+    navigation or edge-swipe summon). Flipping the latch immediately calls
+    updateVisibilityConstraints() on all live delegates so observers and
+    TabBrowserControlsConstraintsHelper see the change without delay.
+  * BrowserControlsManager#setPositionsForTab() sets the latch when the
+    renderer reports the toolbar controls (top or bottom) scrolled fully
+    out of view (1px tolerance). The latch defaults to false.
+  * HTML fullscreen (mPersistentFullscreenMode) still takes precedence.
+  * Restore: pressing Ctrl+L in KeyboardShortcuts clears the latch and
+    calls TabBrowserControlsConstraintsHelper.update(..., SHOWN, true)
+    when the current tab has a WebContents. Alt+D is intentionally left
+    untouched because it is often bound at the OS level.
+
+License: GPL-3.0-only - https://spdx.org/licenses/GPL-3.0-only.html
+---
+ .../chromium/chrome/browser/KeyboardShortcuts.java | 13 +++++++++
+ .../browser/fullscreen/BrowserControlsManager.java | 12 +++++++++
+ ...wserStateBrowserControlsVisibilityDelegate.java | 31 +++++++++++++++++++++-
+ 3 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/KeyboardShortcuts.java b/chrome/android/java/src/org/chromium/chrome/browser/KeyboardShortcuts.java
+--- a/chrome/android/java/src/org/chromium/chrome/browser/KeyboardShortcuts.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/KeyboardShortcuts.java
+@@ -24,8 +24,10 @@ import org.jni_zero.CalledByNative;
+ import org.chromium.base.metrics.RecordHistogram;
+ import org.chromium.base.ui.KeyboardUtils;
+ import org.chromium.build.annotations.NullMarked;
++import org.chromium.cc.input.BrowserControlsState;
+ import org.chromium.chrome.R;
+ import org.chromium.chrome.browser.bookmarks.bar.BookmarkBarUtils;
++import org.chromium.chrome.browser.browser_controls.BrowserStateBrowserControlsVisibilityDelegate;
+ import org.chromium.chrome.browser.feedback.FeedbackPolicyManager;
+ import org.chromium.chrome.browser.flags.ChromeFeatureList;
+ import org.chromium.chrome.browser.fullscreen.FullscreenManager;
+@@ -33,6 +35,7 @@ import org.chromium.chrome.browser.homepage.HomepageManager;
+ import org.chromium.chrome.browser.incognito.IncognitoUtils;
+ import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
+ import org.chromium.chrome.browser.tab.Tab;
++import org.chromium.chrome.browser.tab.TabBrowserControlsConstraintsHelper;
+ import org.chromium.chrome.browser.tabmodel.PinnedTabClosureManagerFactory;
+ import org.chromium.chrome.browser.tabmodel.TabClosingSource;
+ import org.chromium.chrome.browser.tabmodel.TabClosureParams;
+@@ -1254,6 +1257,16 @@ public class KeyboardShortcuts {
+                             R.id.find_in_page_id, false);
+                     return true;
+                 case KeyboardShortcutsSemanticMeaning.JUMP_TO_OMNIBOX:
++                    // Cromite: Ctrl+L is the keyboard "summon the omnibox"
++                    // gesture. Clear the sticky-hidden-toolbar latch and
++                    // force the toolbar shown (leaving Alt+D untouched).
++                    if (event.isCtrlPressed() && keyCode == KeyEvent.KEYCODE_L) {
++                        BrowserStateBrowserControlsVisibilityDelegate.setUserHidToolbar(false);
++                        if (currentTab != null && currentTab.getWebContents() != null) {
++                            TabBrowserControlsConstraintsHelper.update(
++                                    currentTab, BrowserControlsState.SHOWN, true);
++                        }
++                    }
+                     menuOrKeyboardActionController.onMenuOrKeyboardAction(
+                             R.id.focus_url_bar, false);
+                     return true;
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/fullscreen/BrowserControlsManager.java b/chrome/android/java/src/org/chromium/chrome/browser/fullscreen/BrowserControlsManager.java
+--- a/chrome/android/java/src/org/chromium/chrome/browser/fullscreen/BrowserControlsManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/fullscreen/BrowserControlsManager.java
+@@ -967,6 +967,18 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
+         mRendererTopControlsMinHeightOffset = topControlsMinHeightOffset;
+         mRendererBottomControlsMinHeightOffset = bottomControlsMinHeightOffset;
+         mRendererTopContentOffset = rendererTopContentOffset;
++        // Cromite: latch sticky-hidden when renderer reports the toolbar
++        // controls fully out of view (1px tolerance).
++        int topH = getTopControlsHeight();
++        int bottomH = getBottomControlsHeight();
++        if ((mControlsPosition == ControlsPosition.TOP
++                        && topH > 0
++                        && rendererTopControlOffset <= -topH + 1)
++                || (mControlsPosition == ControlsPosition.BOTTOM
++                        && bottomH > 0
++                        && rendererBottomControlOffset >= bottomH - 1)) {
++            BrowserStateBrowserControlsVisibilityDelegate.setUserHidToolbar(true);
++        }
+ 
+         mControlsAtMinHeight.set(
+                 getContentOffset() == getTopControlsMinHeight()
+diff --git a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BrowserStateBrowserControlsVisibilityDelegate.java b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BrowserStateBrowserControlsVisibilityDelegate.java
+--- a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BrowserStateBrowserControlsVisibilityDelegate.java
++++ b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BrowserStateBrowserControlsVisibilityDelegate.java
+@@ -10,6 +10,7 @@ import android.os.SystemClock;
+ import androidx.annotation.VisibleForTesting;
+ 
+ import org.chromium.base.CommandLine;
++import org.chromium.base.ObserverList;
+ import org.chromium.base.ResettersForTesting;
+ import org.chromium.base.lifetime.Destroyable;
+ import org.chromium.base.supplier.NonNullObservableSupplier;
+@@ -42,6 +43,12 @@ public class BrowserStateBrowserControlsVisibilityDelegate extends BrowserContro
+     private long mCurrentShowingStartTime;
+     private int temporaryToken;
+ 
++    // Cromite: process-wide sticky-hidden-toolbar latch and live delegate
++    // registry so flipping the latch immediately updates all observers.
++    private static final ObserverList<BrowserStateBrowserControlsVisibilityDelegate> sInstances =
++            new ObserverList<>();
++    private static boolean sUserHidToolbar;
++
+     /**
+      * Constructs a BrowserControlsVisibilityDelegate designed to deal with overrides driven by the
+      * browser UI (as opposed to the state of the tab).
+@@ -54,6 +61,7 @@ public class BrowserStateBrowserControlsVisibilityDelegate extends BrowserContro
+         mPersistentFullscreenMode = persistentFullscreenMode;
+         persistentFullscreenMode.addSyncObserverAndPostIfNonNull(
+                 (persistentMode) -> updateVisibilityConstraints());
++        sInstances.addObserver(this);
+         updateVisibilityConstraints();
+     }
+ 
+@@ -116,7 +124,11 @@ public class BrowserStateBrowserControlsVisibilityDelegate extends BrowserContro
+     private @BrowserControlsState int calculateVisibilityConstraints() {
+         if (mPersistentFullscreenMode.get()) {
+             return BrowserControlsState.HIDDEN;
+-        } else if (ChromeFeatureList.sToolbarScrollAblation.isEnabled()
++        }
++        if (sUserHidToolbar) {
++            return BrowserControlsState.HIDDEN;
++        }
++        if (ChromeFeatureList.sToolbarScrollAblation.isEnabled()
+                 || (mTokenHolder.hasTokens() && !sDisableOverridesForTesting)) {
+             return BrowserControlsState.SHOWN;
+         }
+@@ -133,9 +145,26 @@ public class BrowserStateBrowserControlsVisibilityDelegate extends BrowserContro
+         ResettersForTesting.register(() -> sDisableOverridesForTesting = false);
+     }
+ 
++    /**
++     * Cromite: set or clear the sticky hidden-toolbar latch and push updated
++     * constraints to all live delegates immediately.
++     */
++    public static void setUserHidToolbar(boolean value) {
++        if (sUserHidToolbar == value) return;
++        sUserHidToolbar = value;
++        for (BrowserStateBrowserControlsVisibilityDelegate instance : sInstances) {
++            instance.updateVisibilityConstraints();
++        }
++    }
++
++    public static boolean isUserHidToolbar() {
++        return sUserHidToolbar;
++    }
++
+     /** Performs clean-up. */
+     @Override
+     public void destroy() {
++        sInstances.removeObserver(this);
+         mHandler.removeCallbacksAndMessages(null);
+     }
+ }
+--

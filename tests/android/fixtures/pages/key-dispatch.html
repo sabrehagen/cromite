@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Key Dispatch Page</title>
+  <style>
+    body { font: 22px/1.4 sans-serif; padding: 24px; }
+    button { display: block; padding: 14px 22px; margin: 8px 0; font-size: 18px; }
+    a { font-size: 22px; }
+  </style>
+</head>
+<body>
+  <h1>KEY_DISPATCH_PAGE</h1>
+  <p><a id="link-to-a" href="page-a.html">LINK_TO_PAGE_A</a></p>
+  <button id="setup-group">SETUP_GROUP_ACTIVE</button>
+  <script>
+    document.getElementById("setup-group").onclick = () => {
+      window.postMessage({ type: "EXTPROBE_GROUP_ACTIVE_TAB" }, "*");
+      console.log("PAGE_REQUESTED_GROUP_ACTIVE_TAB");
+    };
+  </script>
+</body>
+</html>

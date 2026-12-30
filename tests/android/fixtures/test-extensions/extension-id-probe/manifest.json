@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Extension ID Probe (test)",
+  "version": "1.0",
+  "description": "Logs tab/group events and bridges page setup requests for the Cromite Android Vimium test harness.",
+  "permissions": ["management", "tabs", "tabGroups"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Tabs Counter (test)",
+  "version": "1.0",
+  "description": "Exercises chrome.tabs.* and chrome.tabGroups.* APIs for the Cromite Android test harness.",
+  "permissions": ["tabs", "tabGroups"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

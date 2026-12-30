@@ -1,0 +1,76 @@
+From: Cromite Tabs Create Fix <noreply@example.com>
+Date: Tue, 29 Apr 2026 00:00:00 +0000
+Subject: Fix chrome.tabs.create "No current window" from Android extensions
+
+When an MV3 extension service worker on Android calls chrome.tabs.create()
+without an explicit windowId (defaulting to kCurrentWindowId),
+ExtensionTabUtil::GetControllerFromWindowID() delegates to
+ChromeExtensionFunctionDetails::GetCurrentWindowController(), which returns
+null because a service worker has no associated active tab.
+
+TabsCreateFunction::Run() then returns "No current window" immediately.
+
+Fix: on Android, when no browser was found and the caller requested the
+current window (omitted windowId or kCurrentWindowId), iterate active
+browser windows via ForEachCurrentBrowserWindowInterfaceOrderedByActivation()
+and select the most recently activated window matching the calling profile
+(enforcing IsSameOrParent and include_incognito_information(), matching
+TabsQueryFunction::MatchesWindow). Prefer TYPE_NORMAL windows when present.
+Explicit invalid windowIds continue to return an error, and desktop paths
+are unchanged.
+
+License: GPL-3.0-only - https://spdx.org/licenses/GPL-3.0-only.html
+---
+ chrome/browser/extensions/api/tabs/tabs_api.cc | 39 ++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/chrome/browser/extensions/api/tabs/tabs_api.cc b/chrome/browser/extensions/api/tabs/tabs_api.cc
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -2144,6 +2144,45 @@ ExtensionFunction::ResponseAction TabsCreateFunction::Run() {
+   // We didn't find a browser. Bail.
+   // TODO(https://crbug.com/468223125): This isn't consistent, since sometimes
+   // we *will* create a new browser below.
++#if BUILDFLAG(IS_ANDROID)
++  if (!browser &&
++      (!create_properties.window_id.has_value() ||
++       *create_properties.window_id == extension_misc::kCurrentWindowId)) {
++    // chrome.tabs.create() from an extension service worker on Android hits
++    // this null path because GetCurrentWindowController() has no active tab
++    // to anchor on. Select the most recently activated matching browser
++    // window via the cross-platform activation-ordered iterator, enforcing
++    // the same profile and incognito rules as TabsQueryFunction::MatchesWindow.
++    Profile* fallback_profile = Profile::FromBrowserContext(browser_context());
++    BrowserWindowInterface* fallback_non_normal = nullptr;
++    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++        [&](BrowserWindowInterface* candidate) {
++          Profile* cand_profile = candidate->GetProfile();
++          if (!cand_profile || !fallback_profile ||
++              !fallback_profile->IsSameOrParent(cand_profile)) {
++            return true;
++          }
++          if (!include_incognito_information() &&
++              fallback_profile != cand_profile) {
++            return true;
++          }
++          if (candidate->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++            browser = candidate;
++            return false;
++          }
++          if (!fallback_non_normal) {
++            fallback_non_normal = candidate;
++          }
++          return true;
++        });
++    if (!browser) {
++      browser = fallback_non_normal;
++    }
++    if (browser) {
++      error.clear();
++    }
++  }
++#endif
+   if (!browser) {
+     return RespondNow(Error(std::move(error)));
+   }
+--
